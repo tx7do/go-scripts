@@ -144,3 +144,22 @@ func TestModuleHTTPEndToEnd(t *testing.T) {
 		t.Error("get with loopback deny should fail, got nil")
 	}
 }
+
+// 护栏开启时代理环境变量不生效（Proxy nil）：走代理时 DialContext 拿到的是
+// 代理地址，拦网表会把内网代理误拒、也审查不到代理之后的真实目标。
+// 逃生门模式保持既有行为（DefaultTransport 的代理语义）。
+func TestBuildHTTPClientProxySemantics(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+
+	guarded := BuildHTTPClient(NormalizeHTTPOptions(HTTPOptions{DenyLoopback: true}))
+	if tr, ok := guarded.Transport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Error("guarded client must not honor proxy env (Proxy should be nil)")
+	}
+
+	escape := BuildHTTPClient(NormalizeHTTPOptions(HTTPOptions{DenyLoopback: false}))
+	tr, ok := escape.Transport.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		t.Error("escape-hatch client should keep the default proxy semantics")
+	}
+}

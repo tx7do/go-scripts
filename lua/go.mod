@@ -35,7 +35,7 @@ require (
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/prometheus/client_golang v1.24.1 // indirect
-	github.com/tx7do/go-scripts/hostmodule v0.0.1
+	github.com/tx7do/go-scripts/hostmodule v0.0.2
 	github.com/tx7do/go-utils/crypto v0.0.4
 	github.com/tx7do/kratos-bootstrap/logger v0.1.3
 	gopkg.in/yaml.v2 v2.4.0 // indirect

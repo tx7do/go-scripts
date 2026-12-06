@@ -33,12 +33,16 @@ type HTTPOptions struct {
 	// MaxResponseBody 响应体上限字节（默认/上限 1MB）。
 	MaxResponseBody int64
 	// DenyLoopback 内网/环回地址硬禁开关（装配侧显式置 true 才生效）。
-	// 开启后防 SSRF 是三层：URL 层拒私网/环回/链路本地 IP 字面量（十进制
-	// 变形如 2130706433 一并命中）、拨号前解析 hostname 并对**每一条**
-	// DNS 记录过同一张拦网表（白名单域名解析到内网 IP 的记录整名拒绝）、
-	// 并且直接 dial 检验过的那个 IP——"校验的地址"与"连接的地址"是同一个，
-	// TOCTOU 重绑定窗口关闭。置 false 为测试逃生门（httptest 监听
-	// 127.0.0.1），整条 IP 防线关闭、白名单照常生效。
+	// 开启后防 SSRF 是三层：URL 层拒私网/环回/链路本地 IP 字面量（点分与
+	// IPv6 文本形态）、拨号前解析 hostname 并对**每一条** DNS 记录过同一张
+	// 拦网表（白名单域名解析到内网 IP 的记录整名拒绝）、并且直接 dial 检验过
+	// 的那个 IP——"校验的地址"与"连接的地址"是同一个，TOCTOU 重绑定窗口关闭。
+	// **开启护栏时代理环境变量（HTTP_PROXY 等）不再生效**：走代理时拨号层
+	// 拿到的是代理地址，护栏既无法审查代理之后的真实目标，又会把内网代理
+	// （本机 clash / 公司 10.x 代理是常见形态）误当 SSRF 目标拒掉——沙箱的
+	// 出口控制与黑盒代理跳转不相容，同 go-utils/notify 的 guarded client
+	// 先例（护栏客户端不接代理）。置 false 为测试逃生门（httptest 监听
+	// 127.0.0.1），整条 IP 防线关闭、白名单照常生效、代理语义保持原样。
 	DenyLoopback bool
 }
 
@@ -236,16 +240,22 @@ func HTTPRequest(ctx context.Context, client *http.Client, rawURL, method string
 // DenyLoopback 开启时拨号层也设防：解析 hostname、对每条 DNS 记录过拦网表、
 // 直接 dial 检验过的那个 IP——URL 校验与真实连接之间不再有第二次解析，
 // DNS 重绑定（校验时公网、连接时内网）的 TOCTOU 窗口就此关闭。
+// 护栏开启时代理环境变量不生效（Proxy 置 nil）：走代理时 DialContext 拿到的
+// 是代理地址，拦网表会把内网代理误拒、也审查不到代理之后的真实目标。
 func BuildHTTPClient(opts HTTPOptions) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}
 
-	// 从 DefaultTransport 克隆而不是裸 Transport：保留代理环境变量
-	// （HTTP_PROXY 等）与 HTTP/2 尝试语义，只把拨号换成设防版本。
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	var transport *http.Transport
 	if opts.DenyLoopback {
-		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialGuarded(ctx, dialer, network, addr)
+		// 裸 Transport：无代理（理由见 DenyLoopback 注释），拨号换设防版本。
+		transport = &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dialGuarded(ctx, dialer, network, addr)
+			},
 		}
+	} else {
+		// 逃生门保持既有行为：DefaultTransport 克隆（代理环境变量 + HTTP/2）。
+		transport = http.DefaultTransport.(*http.Transport).Clone()
 	}
 
 	return &http.Client{
