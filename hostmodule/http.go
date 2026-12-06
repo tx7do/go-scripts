@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -31,9 +32,13 @@ type HTTPOptions struct {
 	Timeout time.Duration
 	// MaxResponseBody 响应体上限字节（默认/上限 1MB）。
 	MaxResponseBody int64
-	// DenyLoopback 环回地址硬禁开关（默认 true）。
-	// 即使白名单显式列出 localhost/127.0.0.1 也拒绝，防 SSRF 基线；
-	// 仅测试环境（httptest 监听 127.0.0.1）显式置 false 放行。
+	// DenyLoopback 内网/环回地址硬禁开关（装配侧显式置 true 才生效）。
+	// 开启后防 SSRF 是三层：URL 层拒私网/环回/链路本地 IP 字面量（十进制
+	// 变形如 2130706433 一并命中）、拨号前解析 hostname 并对**每一条**
+	// DNS 记录过同一张拦网表（白名单域名解析到内网 IP 的记录整名拒绝）、
+	// 并且直接 dial 检验过的那个 IP——"校验的地址"与"连接的地址"是同一个，
+	// TOCTOU 重绑定窗口关闭。置 false 为测试逃生门（httptest 监听
+	// 127.0.0.1），整条 IP 防线关闭、白名单照常生效。
 	DenyLoopback bool
 }
 
@@ -76,8 +81,63 @@ func NormalizeHTTPOptions(o HTTPOptions) HTTPOptions {
 	return o
 }
 
+// blockedNets SSRF 拦网的地址段。
+//
+// 为什么是一张显式 CIDR 表而不是 net.IP 的一组布尔判断：布尔法会漏掉
+// 100.64.0.0/10（CGNAT，Go 的 IsPrivate 只认 RFC1918 三段，且其文档明写
+// "不得用于访问控制"），而这张表里每一项都是"本进程真能打到东西"的段：
+// 环回、RFC1918、CGNAT、链路本地（含 169.254.169.254 这块云元数据端点）、
+// 组播与保留段。表还有一个好处：想知道防线是什么，读这一处就够。
+var blockedNets = mustParseNets(
+	"0.0.0.0/8", // "本网络"：部分实现把 0.x 当本地
+	"10.0.0.0/8",
+	"100.64.0.0/10", // CGNAT：K8s 服务网段常落在这里
+	"127.0.0.0/8",
+	"169.254.0.0/16", // 链路本地 + 云厂商元数据端点
+	"172.16.0.0/12",
+	"192.0.0.0/24",
+	"192.168.0.0/16",
+	"198.18.0.0/15", // 基准测试段
+	"224.0.0.0/4",
+	"240.0.0.0/4",
+	"::1/128",
+	"fc00::/7", // IPv6 ULA
+	"fe80::/10",
+)
+
+// mustParseNets 解析拦网表；写错在包初始化期 panic，不留到第一次出站才报错。
+func mustParseNets(cidrs ...string) []*net.IPNet {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, parsed, err := net.ParseCIDR(c)
+		if err != nil {
+			panic(fmt.Sprintf("hostmodule: bad blocked CIDR %q: %v", c, err))
+		}
+		nets = append(nets, parsed)
+	}
+	return nets
+}
+
+// IsBlockedIP 报告地址是否落在 SSRF 拦网表里。
+// 返回的 reason 会进错误文案，所以要能看懂"为什么这条被拦"。
+func IsBlockedIP(ip net.IP) (bool, string) {
+	if ip == nil {
+		return true, "not an IP address"
+	}
+	for _, parsed := range blockedNets {
+		if parsed.Contains(ip) {
+			return true, "inside the blocked range " + parsed.String()
+		}
+	}
+	return false, ""
+}
+
 // CheckAllowedURL 校验 URL：仅 http(s)、host 必须精确命中白名单
 // （支持 "*.example.com" 通配一级子域；裸 "example.com" 不含子域）。
+// DenyLoopback 开启时，host 是 IP 字面量的（点分十进制与 IPv6 文本形态，
+// 经 ParseIP 归一化判定）还要过 SSRF 拦网表——此前只比对 5 个字符串字面量，
+// 全部私网段都能溜过去；非 IP 形态的变形串（十进制整数等）ParseIP 不认，
+// 它们同样过不了拨号期的 DNS 解析，不会成为可达地址。
 func CheckAllowedURL(rawURL string, allowed []string, denyLoopback bool) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -92,9 +152,12 @@ func CheckAllowedURL(rawURL string, allowed []string, denyLoopback bool) error {
 	}
 	// 环回/元数据地址硬禁（防 SSRF 基线）；DenyLoopback=false 仅为测试逃生门
 	if denyLoopback {
-		for _, banned := range []string{"localhost", "127.0.0.1", "0.0.0.0", "::1", "169.254.169.254"} {
-			if host == banned {
-				return fmt.Errorf("host %q is not allowed", host)
+		if host == "localhost" {
+			return fmt.Errorf("host %q is not allowed", host)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if blocked, reason := IsBlockedIP(ip); blocked {
+				return fmt.Errorf("host %q is not allowed: %s", host, reason)
 			}
 		}
 	}
@@ -170,9 +233,24 @@ func HTTPRequest(ctx context.Context, client *http.Client, rawURL, method string
 
 // BuildHTTPClient 构造带重定向限制的出站客户端。
 // 重定向每次跳转都会重新校验白名单（CheckRedirect 内），防止白名单域名 302 到内网。
+// DenyLoopback 开启时拨号层也设防：解析 hostname、对每条 DNS 记录过拦网表、
+// 直接 dial 检验过的那个 IP——URL 校验与真实连接之间不再有第二次解析，
+// DNS 重绑定（校验时公网、连接时内网）的 TOCTOU 窗口就此关闭。
 func BuildHTTPClient(opts HTTPOptions) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}
+
+	// 从 DefaultTransport 克隆而不是裸 Transport：保留代理环境变量
+	// （HTTP_PROXY 等）与 HTTP/2 尝试语义，只把拨号换成设防版本。
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if opts.DenyLoopback {
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialGuarded(ctx, dialer, network, addr)
+		}
+	}
+
 	return &http.Client{
-		Timeout: opts.Timeout,
+		Timeout:   opts.Timeout,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxRedirects {
 				return errors.New("too many redirects")
@@ -180,6 +258,43 @@ func BuildHTTPClient(opts HTTPOptions) *http.Client {
 			return CheckAllowedURL(req.URL.String(), opts.AllowedDomains, opts.DenyLoopback)
 		},
 	}
+}
+
+// dialGuarded 解析 addr 的 hostname，挑一个不在拦网表里的 IP 直连。
+//
+// 一个名字只要有一条记录指向内网就整条拒掉：允许"混着指"等于把
+// "这一次到底打到了哪"交给 DNS 的返回顺序。
+func dialGuarded(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("bad dial address %q: %w", addr, err)
+	}
+
+	// "ip" 而非 network：这里要的是"两种族都查"，而 network 传的是 tcp/tcp4/tcp6 这类协议名。
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %q failed: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("%q resolves to no address", host)
+	}
+
+	for _, ip := range ips {
+		if blocked, reason := IsBlockedIP(ip.IP); blocked {
+			return nil, fmt.Errorf("host %q resolves to %s which is %s — off-host requests must point at a public address",
+				host, ip.IP.String(), reason)
+		}
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+		if dialErr != nil {
+			// 这个 IP 试不通就接着试下一个：多 A 记录（v4/v6 双栈）是常态，
+			// 拿第一条的连接失败当整次请求的失败会误判。
+			err = dialErr
+			continue
+		}
+		return conn, nil
+	}
+
+	return nil, fmt.Errorf("dial %q failed: %w", addr, err)
 }
 
 // errInvalid 构造脚本侧参数错误（goja 桥接后转 JS 异常）。
