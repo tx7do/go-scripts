@@ -77,6 +77,7 @@ type engine struct {
 	// Hot reload state
 	watchers   map[string]context.CancelFunc
 	watchersMu sync.Mutex
+	watchersWg sync.WaitGroup
 }
 
 // newCELEngine creates a CEL engine instance.
@@ -124,27 +125,29 @@ func (e *engine) Init(_ context.Context) error {
 // Close destroys the engine and releases underlying resources.
 func (e *engine) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 
 	if !e.initialized {
 		e.setLastError(ErrCELEngineNotInitialized)
+		e.mu.Unlock()
 		return ErrCELEngineNotInitialized
 	}
 
 	e.stopAllWatchers()
 
 	e.execMu.Lock()
-	defer e.execMu.Unlock()
-
 	e.env = nil
 	e.programs = nil
 	e.hostFuncs = nil
 	e.globals = nil
 	e.initialized = false
+	e.execMu.Unlock()
+	e.mu.Unlock()
 
 	e.lastErrorMu.Lock()
 	e.lastError = nil
 	e.lastErrorMu.Unlock()
+
+	e.watchersWg.Wait()
 
 	return nil
 }
@@ -513,9 +516,30 @@ func (e *engine) CallFunction(_ context.Context, name string, args ...any) (any,
 
 	// Convert args to reflect.Value and call.
 	fnVal := reflect.ValueOf(fi.fn)
+	fnType := fnVal.Type()
+	if !fnType.IsVariadic() && len(args) != fnType.NumIn() {
+		err := fmt.Errorf("cel engine: CallFunction %s expects %d args, got %d", name, fnType.NumIn(), len(args))
+		e.setLastError(err)
+		return nil, err
+	}
 	argVals := make([]reflect.Value, len(args))
 	for i, a := range args {
-		argVals[i] = reflect.ValueOf(a)
+		if a == nil {
+			if i < fnType.NumIn() {
+				argVals[i] = reflect.Zero(fnType.In(i))
+			} else {
+				argVals[i] = reflect.Zero(reflect.TypeOf((*any)(nil)).Elem())
+			}
+			continue
+		}
+		v := reflect.ValueOf(a)
+		if i < fnType.NumIn() && !fnType.IsVariadic() {
+			paramType := fnType.In(i)
+			if v.Type() != paramType && v.Type().ConvertibleTo(paramType) {
+				v = v.Convert(paramType)
+			}
+		}
+		argVals[i] = v
 	}
 
 	results := fnVal.Call(argVals)
@@ -646,7 +670,9 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 	e.watchers[key] = cancel
 	e.watchersMu.Unlock()
 
+	e.watchersWg.Add(1)
 	go func() {
+		defer e.watchersWg.Done()
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()

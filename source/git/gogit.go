@@ -47,11 +47,15 @@ func (g *goGit) Clone(ctx contextWrap, repoURL, localPath, branch string, depth 
 	}
 
 	// Set auth if configured.
-	if clientOpts := g.buildClientOptions(); len(clientOpts) > 0 {
+	clientOpts, err := g.buildClientOptions()
+	if err != nil {
+		return err
+	}
+	if len(clientOpts) > 0 {
 		opts.ClientOptions = clientOpts
 	}
 
-	_, err := gogit.PlainClone(localPath, opts)
+	_, err = gogit.PlainClone(localPath, opts)
 	if err != nil {
 		// If branch-as-branch failed, clean up any partial localPath and try as tag.
 		if branch != "HEAD" && branch != "" && !isFullRef(branch) {
@@ -82,7 +86,11 @@ func (g *goGit) Pull(ctx contextWrap, localPath string) error {
 	opts := &gogit.PullOptions{
 		Progress: nil,
 	}
-	if clientOpts := g.buildClientOptions(); len(clientOpts) > 0 {
+	clientOpts, err := g.buildClientOptions()
+	if err != nil {
+		return err
+	}
+	if len(clientOpts) > 0 {
 		opts.ClientOptions = clientOpts
 	}
 
@@ -131,7 +139,7 @@ func (g *goGit) Cleanup(localPath string) error {
 
 // buildClientOptions constructs the appropriate client.Option slice based on
 // the auth configuration. Returns nil if no auth is configured.
-func (g *goGit) buildClientOptions() []client.Option {
+func (g *goGit) buildClientOptions() ([]client.Option, error) {
 	// Token auth (highest priority for HTTPS).
 	if g.auth.token != "" {
 		return []client.Option{
@@ -139,7 +147,7 @@ func (g *goGit) buildClientOptions() []client.Option {
 				Username: "token", // GitHub / GitLab expect any username with token as password.
 				Password: g.auth.token,
 			}),
-		}
+		}, nil
 	}
 
 	// Username/password auth.
@@ -149,27 +157,27 @@ func (g *goGit) buildClientOptions() []client.Option {
 				Username: g.auth.username,
 				Password: g.auth.password,
 			}),
-		}
+		}, nil
 	}
 
 	// SSH key auth.
 	if g.auth.sshKey != "" {
 		publicKeys, err := sshauth.NewPublicKeysFromFile("git", g.auth.sshKey, "")
 		if err != nil {
-			return nil
+			return nil, fmt.Errorf("load ssh key %q: %w", g.auth.sshKey, err)
 		}
 		return []client.Option{
 			client.WithSSHAuth(publicKeys),
-		}
+		}, nil
 	}
 
-	return nil
+	return nil, nil
 }
 
 // isFullRef checks if the branch string is already a full reference name
 // (e.g., "refs/heads/main" or "refs/tags/v1.0").
 func isFullRef(branch string) bool {
-	return len(branch) > 5 && (branch[:5] == "refs/" || branch == "HEAD")
+	return len(branch) > 5 && branch[:5] == "refs/"
 }
 
 // Ensure goGit implements gitAPI at compile time.

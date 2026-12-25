@@ -64,6 +64,7 @@ type engine struct {
 	// Hot reload state
 	watchers   map[string]context.CancelFunc
 	watchersMu sync.Mutex
+	watchersWg sync.WaitGroup
 }
 
 // newTCLEngine creates a TCL engine instance.
@@ -119,10 +120,10 @@ func (e *engine) Init(_ context.Context) error {
 // Close destroys the engine and releases resources.
 func (e *engine) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 
 	if !e.initialized {
 		e.setLastError(ErrTCLEngineNotInitialized)
+		e.mu.Unlock()
 		return ErrTCLEngineNotInitialized
 	}
 
@@ -140,10 +141,13 @@ func (e *engine) Close() error {
 	e.scripts = nil
 	e.hostFuncs = nil
 	e.initialized = false
+	e.mu.Unlock()
 
 	e.lastErrorMu.Lock()
 	e.lastError = nil
 	e.lastErrorMu.Unlock()
+
+	e.watchersWg.Wait()
 
 	return nil
 }
@@ -605,7 +609,9 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 	e.watchers[key] = cancel
 	e.watchersMu.Unlock()
 
+	e.watchersWg.Add(1)
 	go func() {
+		defer e.watchersWg.Done()
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()

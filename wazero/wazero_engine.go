@@ -70,6 +70,7 @@ type engine struct {
 	// Hot reload state
 	watchers   map[string]context.CancelFunc
 	watchersMu sync.Mutex
+	watchersWg sync.WaitGroup
 }
 
 // newWazeroEngine creates a Wazero engine instance.
@@ -109,10 +110,10 @@ func (e *engine) Init(ctx context.Context) error {
 // Close destroys the engine and releases underlying resources.
 func (e *engine) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 
 	if !e.initialized {
 		e.setLastError(ErrWazeroEngineNotInitialized)
+		e.mu.Unlock()
 		return ErrWazeroEngineNotInitialized
 	}
 
@@ -120,7 +121,6 @@ func (e *engine) Close() error {
 	e.stopAllWatchers()
 
 	e.execMu.Lock()
-	defer e.execMu.Unlock()
 
 	// Close the instantiated module.
 	if e.instance != nil {
@@ -148,10 +148,14 @@ func (e *engine) Close() error {
 	}
 
 	e.initialized = false
+	e.execMu.Unlock()
+	e.mu.Unlock()
 
 	e.lastErrorMu.Lock()
 	e.lastError = nil
 	e.lastErrorMu.Unlock()
+
+	e.watchersWg.Wait()
 
 	return nil
 }
@@ -561,7 +565,9 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 	e.watchers[key] = cancel
 	e.watchersMu.Unlock()
 
+	e.watchersWg.Add(1)
 	go func() {
+		defer e.watchersWg.Done()
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()

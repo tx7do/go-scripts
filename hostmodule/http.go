@@ -53,7 +53,7 @@ const EnvHTTPAllowedDomains = "SCRIPT_HTTP_ALLOWED_DOMAINS"
 // 未设置 = 空 = 全部出站拒绝（fail-closed）。
 func HTTPAllowlistFromEnv() HTTPOptions {
 	raw := strings.TrimSpace(os.Getenv(EnvHTTPAllowedDomains))
-	opts := HTTPOptions{}
+	opts := HTTPOptions{DenyLoopback: true}
 	if raw == "" {
 		return opts
 	}
@@ -254,11 +254,14 @@ func BuildHTTPClient(opts HTTPOptions) *http.Client {
 
 	var transport *http.Transport
 	if opts.DenyLoopback {
-		// 裸 Transport：无代理（理由见 DenyLoopback 注释），拨号换设防版本。
+		// 裸 Transport：无代理（理由见 DenyLoopback 注释），拨号换设防版本，
+		// 并设置与 DefaultTransport 一致的空闲连接与 TLS 握手超时以防连接泄漏。
 		transport = &http.Transport{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return dialGuarded(ctx, dialer, network, addr)
 			},
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
 		}
 	} else {
 		// 逃生门保持既有行为：DefaultTransport 克隆（代理环境变量 + HTTP/2）。

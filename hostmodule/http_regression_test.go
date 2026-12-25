@@ -98,6 +98,7 @@ func TestModuleHTTP_AndAllowlistFromEnv(t *testing.T) {
 	t.Setenv(EnvHTTPAllowedDomains, "Example.com, *.api.test ")
 	opts := HTTPAllowlistFromEnv()
 	assert.Equal(t, []string{"Example.com", "*.api.test"}, opts.AllowedDomains)
+	assert.True(t, opts.DenyLoopback, "HTTPAllowlistFromEnv must fail-closed with DenyLoopback=true")
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(r.Method))
