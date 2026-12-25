@@ -221,7 +221,25 @@ func (e *engine) LoadString(_ context.Context, name string, code string) error {
 	}
 
 	e.mu.Lock()
-	e.scripts = append(e.scripts, scriptEntry{name: name, src: code})
+	if !e.initialized {
+		e.mu.Unlock()
+		e.setLastError(ErrTCLEngineNotInitialized)
+		return ErrTCLEngineNotInitialized
+	}
+	entry := scriptEntry{name: name, src: code}
+	replaced := false
+	if name != "" {
+		for i := range e.scripts {
+			if e.scripts[i].name == name {
+				e.scripts[i] = entry
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		e.scripts = append(e.scripts, entry)
+	}
 	e.mu.Unlock()
 
 	e.ClearError()

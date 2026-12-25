@@ -208,11 +208,29 @@ func (e *engine) LoadString(_ context.Context, name string, code string) error {
 	}
 
 	e.mu.Lock()
-	e.programs = append(e.programs, compiledExpr{
+	if !e.initialized {
+		e.mu.Unlock()
+		e.setLastError(ErrExprEngineNotInitialized)
+		return ErrExprEngineNotInitialized
+	}
+	entry := compiledExpr{
 		name:    name,
 		expr:    code,
 		program: program,
-	})
+	}
+	replaced := false
+	if name != "" {
+		for i := range e.programs {
+			if e.programs[i].name == name {
+				e.programs[i] = entry
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		e.programs = append(e.programs, entry)
+	}
 	e.mu.Unlock()
 
 	e.ClearError()

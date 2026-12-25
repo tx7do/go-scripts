@@ -237,16 +237,33 @@ func (e *engine) LoadString(_ context.Context, name string, code string) error {
 		return wrapped
 	}
 
-	// Append outside execMu: e.mu must never be acquired while holding execMu
-	// (lock order is mu → execMu, see rebuildEnvLocked). Concurrent LoadString
-	// callers have no defined relative order, so appending here is safe.
+	// Replace existing entry with the same name (supports hot reload without
+	// accumulating stale duplicates), otherwise append.
 	e.mu.Lock()
-	e.programs = append(e.programs, compiledExpr{
+	if !e.initialized {
+		e.mu.Unlock()
+		e.setLastError(ErrCELEngineNotInitialized)
+		return ErrCELEngineNotInitialized
+	}
+	entry := compiledExpr{
 		name: name,
 		expr: code,
 		ast:  ast,
 		prg:  prg,
-	})
+	}
+	replaced := false
+	if name != "" {
+		for i := range e.programs {
+			if e.programs[i].name == name {
+				e.programs[i] = entry
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		e.programs = append(e.programs, entry)
+	}
 	e.mu.Unlock()
 
 	e.ClearError()

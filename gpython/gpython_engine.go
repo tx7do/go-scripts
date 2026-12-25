@@ -249,21 +249,41 @@ func (e *engine) LoadString(_ context.Context, name string, code string) error {
 	}
 
 	e.execMu.Lock()
-	defer e.execMu.Unlock()
 	if e.ctx == nil {
+		e.execMu.Unlock()
 		e.setLastError(ErrGPythonContextNotInitialized)
 		return ErrGPythonContextNotInitialized
 	}
 
 	compiled, err := py.Compile(code, name, py.ExecMode, 0, true)
+	e.execMu.Unlock()
 	if err != nil {
 		wrapped := fmt.Errorf("%w: %s: %v", ErrGPythonCompileFailed, name, err)
 		e.setLastError(wrapped)
 		return wrapped
 	}
 
+	// Acquire e.mu only after releasing e.execMu (lock order: mu -> execMu).
 	e.mu.Lock()
-	e.scripts = append(e.scripts, scriptEntry{name: name, code: compiled})
+	if !e.initialized {
+		e.mu.Unlock()
+		e.setLastError(ErrGPythonEngineNotInitialized)
+		return ErrGPythonEngineNotInitialized
+	}
+	entry := scriptEntry{name: name, code: compiled}
+	replaced := false
+	if name != "" {
+		for i := range e.scripts {
+			if e.scripts[i].name == name {
+				e.scripts[i] = entry
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		e.scripts = append(e.scripts, entry)
+	}
 	e.mu.Unlock()
 
 	e.ClearError()

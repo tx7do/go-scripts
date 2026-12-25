@@ -2,14 +2,17 @@ package etcd
 
 import (
 	"context"
+	"time"
 )
 
 // Watch returns a channel that signals when the value identified by `key`
 // changes. It uses etcd's native Watch API for efficient event-driven
 // notification without polling.
 //
-// The returned channel is closed when the context is cancelled. Callers
-// should re-Load the script after receiving from the channel.
+// The returned channel is closed when the context is cancelled or Reader.Close
+// is called. If the server cancels the watch (e.g. due to compaction), Watch
+// reconnects after a short backoff. Callers should re-Load the script after
+// receiving from the channel.
 func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error) {
 	// Verify the key has been loaded at least once.
 	r.mu.RLock()
@@ -43,7 +46,19 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 					return
 				}
 				if resp.Canceled {
-					return
+					// Reconnect after a short backoff unless stopped or canceled.
+					timer := time.NewTimer(100 * time.Millisecond)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-stopCh:
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					watchCh = r.client.Watch(ctx, etcdKey)
+					continue
 				}
 				// Signal on any PUT or DELETE event.
 				if len(resp.Events) > 0 {

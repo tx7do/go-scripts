@@ -26,6 +26,14 @@ func TestCELEngine_RegisterFunctionNilDoesNotPanic(t *testing.T) {
 	res, err := eng.CallFunction(context.Background(), "echo", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "hi:", res)
+
+	// Hot reload: same name replaces in place instead of appending duplicates.
+	require.NoError(t, eng.LoadString(context.Background(), "rule.cel", "1 + 1"))
+	require.NoError(t, eng.LoadString(context.Background(), "rule.cel", "2 + 3"))
+	assert.Len(t, eng.programs, 1)
+	out, err := eng.Execute(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), out)
 }
 
 func TestCELUtils_NullArgAndNonStringMapKey(t *testing.T) {

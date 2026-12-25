@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 )
 
 // MultiStrategy selects how MultiSource aggregates its sub-sources.
@@ -122,26 +123,60 @@ func (ms *MultiSource) Close() error {
 	return fmt.Errorf("multi source: close errors: %w", errors.Join(errs...))
 }
 
-// Watch delegates to the first sub-source that implements Watcher.
-// It returns an error if no sub-source supports watching.
-//
-// The strategy is: try each sub-source in order; return the first successful Watch.
-// This allows mixing sources with and without watch support.
+// Watch fans in change signals from every sub-source that implements Watcher.
+// It returns an error if no sub-source supports watching or all Watch calls fail.
 func (ms *MultiSource) Watch(ctx context.Context, key string) (<-chan struct{}, error) {
-	var errs []error
+	var (
+		errs []error
+		chs  []<-chan struct{}
+	)
 	for i, s := range ms.sources {
 		if w, ok := s.(Watcher); ok {
 			ch, err := w.Watch(ctx, key)
 			if err == nil {
-				return ch, nil
+				chs = append(chs, ch)
+			} else {
+				errs = append(errs, fmt.Errorf("source[%d]: %w", i, err))
 			}
-			errs = append(errs, fmt.Errorf("source[%d]: %w", i, err))
 		}
 	}
-	if len(errs) > 0 {
-		return nil, fmt.Errorf("multi source: no watcher available: %w", errors.Join(errs...))
+	if len(chs) == 0 {
+		if len(errs) > 0 {
+			return nil, fmt.Errorf("multi source: no watcher available: %w", errors.Join(errs...))
+		}
+		return nil, errors.New("multi source: none of the sub-sources implement Watcher")
 	}
-	return nil, errors.New("multi source: none of the sub-sources implement Watcher")
+	if len(chs) == 1 {
+		return chs[0], nil
+	}
+
+	merged := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	for _, c := range chs {
+		wg.Add(1)
+		go func(srcCh <-chan struct{}) {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case _, ok := <-srcCh:
+					if !ok {
+						return
+					}
+					select {
+					case merged <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}(c)
+	}
+	go func() {
+		wg.Wait()
+		close(merged)
+	}()
+	return merged, nil
 }
 
 // Compile-time assertion: *MultiSource implements source.ReadWatcher.

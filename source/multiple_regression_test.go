@@ -38,3 +38,41 @@ func TestMultiSource_FirstOKRespectsContextCancel(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 500*time.Millisecond)
 }
+
+type mockWatchSource struct {
+	ch chan struct{}
+}
+
+func (m *mockWatchSource) Load(_ context.Context, _ string) (string, error) { return "", nil }
+func (m *mockWatchSource) Close() error                                     { return nil }
+func (m *mockWatchSource) Watch(_ context.Context, _ string) (<-chan struct{}, error) {
+	return m.ch, nil
+}
+
+func TestMultiSource_WatchFansInAllSubSources(t *testing.T) {
+	w1 := &mockWatchSource{ch: make(chan struct{}, 1)}
+	w2 := &mockWatchSource{ch: make(chan struct{}, 1)}
+	ms, err := NewMultiSource(MultiStrategyFallback, w1, w2)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	merged, err := ms.Watch(ctx, "k")
+	require.NoError(t, err)
+
+	w2.ch <- struct{}{}
+	select {
+	case <-merged:
+	case <-time.After(time.Second):
+		t.Fatal("expected signal from second watcher")
+	}
+
+	w1.ch <- struct{}{}
+	select {
+	case <-merged:
+	case <-time.After(time.Second):
+		t.Fatal("expected signal from first watcher")
+	}
+	close(w1.ch)
+	close(w2.ch)
+}
