@@ -25,7 +25,8 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 	}
 
 	consulKey := r.resolveKey(key)
-	ch := make(chan struct{})
+	ch := make(chan struct{}, 1)
+	stopCh := r.getStopCh()
 
 	go func() {
 		defer close(ch)
@@ -35,6 +36,8 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-stopCh:
 				return
 			case <-ticker.C:
 				q := &api.QueryOptions{}

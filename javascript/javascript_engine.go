@@ -51,6 +51,7 @@ type engine struct {
 	// Hot reload state
 	watchers   map[string]context.CancelFunc // key -> cancel func for the watch goroutine
 	watchersMu sync.Mutex                    // protects watchers
+	watchersWg sync.WaitGroup                // tracks active watch goroutines for clean Close
 }
 
 // newJavascriptEngine creates a JavaScript engine instance.
@@ -95,6 +96,12 @@ func (e *engine) Init(ctx context.Context) error {
 	// themselves, so we must not hold it here.
 	for _, h := range hooks {
 		if err := h(ctx); err != nil {
+			e.mu.Lock()
+			e.execMu.Lock()
+			e.runtime = nil
+			e.initialized = false
+			e.execMu.Unlock()
+			e.mu.Unlock()
 			e.setLastError(err)
 			return err
 		}
@@ -106,10 +113,10 @@ func (e *engine) Init(ctx context.Context) error {
 // Close destroys the engine and releases underlying resources.
 func (e *engine) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 
 	if !e.initialized {
 		e.setLastError(ErrJavascriptEngineNotInitialized)
+		e.mu.Unlock()
 		return ErrJavascriptEngineNotInitialized
 	}
 
@@ -117,15 +124,18 @@ func (e *engine) Close() error {
 	e.stopAllWatchers()
 
 	e.execMu.Lock()
-	defer e.execMu.Unlock()
-
 	e.initialized = false
 	e.runtime = nil
 	e.programs = nil
+	e.execMu.Unlock()
+	e.mu.Unlock()
 
 	e.lastErrorMu.Lock()
 	e.lastError = nil
 	e.lastErrorMu.Unlock()
+
+	// Wait for watch goroutines outside e.mu/e.execMu so any in-flight e.Load exits cleanly.
+	e.watchersWg.Wait()
 
 	return nil
 }
@@ -326,10 +336,10 @@ func (e *engine) ExecuteString(ctx context.Context, name string, code string) (a
 	// watcher never takes execMu (that would deadlock against the run itself).
 	defer e.armCancelWatch(ctx)()
 
-	result, err := e.withRuntime(ctx, func(rt *goja.Runtime) (any, error) {
-		var retErr error
+	result, err := e.withRuntime(ctx, func(rt *goja.Runtime) (res any, retErr error) {
 		defer func() {
 			if r := recover(); r != nil {
+				res = nil
 				retErr = fmt.Errorf("panic in ExecuteString: %v", r)
 			}
 		}()
@@ -338,7 +348,7 @@ func (e *engine) ExecuteString(ctx context.Context, name string, code string) (a
 		if runErr != nil || val == nil {
 			return nil, runErr
 		}
-		return val.Export(), retErr
+		return val.Export(), nil
 	})
 
 	if err != nil {
@@ -387,7 +397,7 @@ func (e *engine) GetGlobal(name string) (any, error) {
 		return nil, ErrJavascriptRuntimeNotInitialized
 	}
 	val := e.runtime.Get(name)
-	if val == nil {
+	if val == nil || goja.IsUndefined(val) {
 		err := fmt.Errorf("global variable %s not found", name)
 		e.setLastError(err)
 		return nil, err
@@ -432,19 +442,16 @@ func (e *engine) CallFunction(ctx context.Context, name string, args ...any) (an
 	// watcher never takes execMu (that would deadlock against the run itself).
 	defer e.armCancelWatch(ctx)()
 
-	result, err := e.withRuntime(ctx, func(rt *goja.Runtime) (any, error) {
-		var (
-			res    any
-			retErr error
-		)
+	result, err := e.withRuntime(ctx, func(rt *goja.Runtime) (res any, retErr error) {
 		defer func() {
 			if r := recover(); r != nil {
+				res = nil
 				retErr = fmt.Errorf("panic in CallFunction %s: %v", name, r)
 			}
 		}()
 
 		v := rt.Get(name)
-		if v == nil {
+		if v == nil || goja.IsUndefined(v) {
 			return nil, fmt.Errorf("function %s not found", name)
 		}
 		fn, ok := goja.AssertFunction(v)
@@ -464,8 +471,7 @@ func (e *engine) CallFunction(ctx context.Context, name string, args ...any) (an
 		if callRes == nil {
 			return nil, nil
 		}
-		res = callRes.Export()
-		return res, retErr
+		return callRes.Export(), nil
 	})
 
 	if err != nil {
@@ -859,10 +865,15 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 	e.watchers[key] = cancel
 	e.watchersMu.Unlock()
 
+	e.watchersWg.Add(1)
 	go func() {
+		defer e.watchersWg.Done()
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()
+			e.watchersMu.Lock()
+			delete(e.watchers, key)
+			e.watchersMu.Unlock()
 			return
 		}
 		for range ch {

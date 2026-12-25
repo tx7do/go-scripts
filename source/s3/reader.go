@@ -40,6 +40,18 @@ type Reader struct {
 
 	mu       sync.RWMutex
 	versions map[string]version // by user-facing key (before prefix is applied)
+	stopOnce sync.Once
+	stopCh   chan struct{}
+}
+
+func (r *Reader) getStopCh() <-chan struct{} {
+	r.mu.Lock()
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	ch := r.stopCh
+	r.mu.Unlock()
+	return ch
 }
 
 // version captures the fields used to detect object mutation.
@@ -182,4 +194,13 @@ func (r *Reader) Load(ctx context.Context, key string) (string, error) {
 // explicit Close method, so this is currently a no-op; the method exists so
 // Reader satisfies [source.Reader] and so future implementations can
 // release resources (custom HTTP transports, pools, ...) here.
-func (r *Reader) Close() error { return nil }
+func (r *Reader) Close() error {
+	r.mu.Lock()
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	stopCh := r.stopCh
+	r.mu.Unlock()
+	r.stopOnce.Do(func() { close(stopCh) })
+	return nil
+}

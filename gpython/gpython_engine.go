@@ -129,6 +129,14 @@ func (e *engine) Init(ctx context.Context) error {
 	// Replay hooks outside the engine locks.
 	for _, h := range hooks {
 		if err := h(ctx); err != nil {
+			e.mu.Lock()
+			e.execMu.Lock()
+			e.module = nil
+			e.hostFuncs = nil
+			e.scripts = nil
+			e.initialized = false
+			e.execMu.Unlock()
+			e.mu.Unlock()
 			e.setLastError(err)
 			return err
 		}
@@ -448,13 +456,18 @@ func (e *engine) RegisterFunction(name string, fn any) error {
 		return ErrGPythonEngineNotInitialized
 	}
 
-	if reflect.TypeOf(fn).Kind() != reflect.Func {
+	if fn == nil || reflect.TypeOf(fn).Kind() != reflect.Func {
 		err := fmt.Errorf("gpython engine: RegisterFunction expects a func type, got %T", fn)
 		e.setLastError(err)
 		return err
 	}
 
 	e.mu.Lock()
+	if !e.initialized || e.hostFuncs == nil {
+		e.mu.Unlock()
+		e.setLastError(ErrGPythonEngineNotInitialized)
+		return ErrGPythonEngineNotInitialized
+	}
 	e.hostFuncs[name] = fn
 	e.mu.Unlock()
 
@@ -486,6 +499,11 @@ func (e *engine) CallFunction(_ context.Context, name string, args ...any) (any,
 		return nil, ErrGPythonEngineNotInitialized
 	}
 
+	// Snapshot host function before taking e.execMu to maintain consistent lock order (mu -> execMu).
+	e.mu.RLock()
+	hostFn, isHost := e.hostFuncs[name]
+	e.mu.RUnlock()
+
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
 
@@ -501,10 +519,6 @@ func (e *engine) CallFunction(_ context.Context, name string, args ...any) (any,
 		return nil, wrapped
 	}
 
-	// Check if it's a host function stored internally.
-	e.mu.RLock()
-	hostFn, isHost := e.hostFuncs[name]
-	e.mu.RUnlock()
 	if isHost {
 		result := callHostFunc(hostFn, args)
 		e.ClearError()
@@ -670,6 +684,9 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()
+			e.watchersMu.Lock()
+			delete(e.watchers, key)
+			e.watchersMu.Unlock()
 			return
 		}
 		for range ch {

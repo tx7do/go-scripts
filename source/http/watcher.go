@@ -25,7 +25,8 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 		return nil, fmt.Errorf("http source: key %q has not been loaded yet; call Load first", key)
 	}
 
-	ch := make(chan struct{})
+	ch := make(chan struct{}, 1)
+	stopCh := r.getStopCh()
 
 	go func() {
 		defer close(ch)
@@ -35,6 +36,8 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-stopCh:
 				return
 			case <-ticker.C:
 				if r.hasContentChanged(ctx, key) {
@@ -68,6 +71,12 @@ func (r *Reader) hasContentChanged(ctx context.Context, key string) bool {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		r.mu.Lock()
+		delete(r.checksums, key)
+		r.mu.Unlock()
+		return true
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return false
 	}

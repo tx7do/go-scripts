@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // sqlDB implements [dbAPI] using the standard database/sql package.
@@ -63,7 +64,8 @@ func newSqlDB(cfg *configOptions) (*sqlDB, error) {
 // GetScript implements dbAPI. It executes the pre-built query and returns the
 // script value and checksum. Returns ErrNotFound when the row is absent.
 func (s *sqlDB) GetScript(ctx context.Context, key string) (string, string, error) {
-	var value, checksum string
+	var value string
+	var checksum sql.NullString
 	err := s.db.QueryRowContext(ctx, s.query, key).Scan(&value, &checksum)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -71,7 +73,7 @@ func (s *sqlDB) GetScript(ctx context.Context, key string) (string, string, erro
 		}
 		return "", "", fmt.Errorf("database source: query %q: %w", key, err)
 	}
-	return value, checksum, nil
+	return value, checksum.String, nil
 }
 
 // Close releases the underlying database connection if this instance owns it.
@@ -111,15 +113,32 @@ func buildQuery(cfg *configOptions) (string, error) {
 		checksumCol = "updated_at"
 	}
 
-	// Build the query with ? placeholder.
-	// Most Go drivers support ? (MySQL, SQLite, pgx/v5).
-	return fmt.Sprintf("SELECT %s, %s FROM %s WHERE %s = ?",
-		quoteIdent(valueCol), quoteIdent(checksumCol),
-		quoteIdent(table), quoteIdent(keyCol)), nil
+	// Choose identifier quoting and placeholder style by driver.
+	// - PostgreSQL (postgres / pgx / pgx/v5): double quotes + $1
+	// - MySQL: backticks + ?
+	// - SQLite / others: double quotes + ?
+	driver := strings.ToLower(strings.TrimSpace(cfg.driver))
+	placeholder := "?"
+	quoteFn := quoteIdent
+	switch {
+	case driver == "postgres" || driver == "postgresql" || strings.HasPrefix(driver, "pgx"):
+		placeholder = "$1"
+	case driver == "mysql":
+		quoteFn = quoteMySQLIdent
+	}
+
+	return fmt.Sprintf("SELECT %s, %s FROM %s WHERE %s = %s",
+		quoteFn(valueCol), quoteFn(checksumCol),
+		quoteFn(table), quoteFn(keyCol), placeholder), nil
 }
 
 // quoteIdent wraps an identifier in double quotes for SQL safety.
 // This handles the common case of reserved keywords and mixed-case identifiers.
 func quoteIdent(name string) string {
-	return "\"" + name + "\""
+	return "\"" + strings.ReplaceAll(name, "\"", "\"\"") + "\""
+}
+
+// quoteMySQLIdent wraps an identifier in backticks for MySQL SQL safety.
+func quoteMySQLIdent(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
 }

@@ -1,4 +1,4 @@
-local my_path = "D:\\GoProject\\go-lua\\script"
+local my_path = "./script"
 package.path = package.path .. [[;]] .. GetLuaPath() .. [[/?.lua;]]
 package.path = package.path .. [[;]] .. my_path .. [[/?.lua;]]
 print(package.path)

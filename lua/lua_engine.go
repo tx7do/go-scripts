@@ -53,6 +53,7 @@ type engine struct {
 	// Hot reload state
 	watchers   map[string]context.CancelFunc // key -> cancel func for the watch goroutine
 	watchersMu sync.Mutex                    // protects watchers
+	watchersWg sync.WaitGroup                // tracks active watch goroutines for clean Close
 }
 
 // newLuaEngine creates a Lua engine instance.
@@ -113,6 +114,17 @@ func (e *engine) Init(ctx context.Context) error {
 	// Replay hooks outside the engine lock.
 	for _, h := range hooks {
 		if err := h(ctx); err != nil {
+			e.mu.Lock()
+			if e.vm != nil {
+				if names := e.snapshotBusinessGlobals(); len(names) > 0 {
+					e.vm.ClearGlobals(names)
+				}
+				e.vm.Destroy()
+				e.vm = nil
+			}
+			e.businessGlobals = nil
+			e.initialized = false
+			e.mu.Unlock()
 			e.setLastError(err)
 			return err
 		}
@@ -124,10 +136,10 @@ func (e *engine) Init(ctx context.Context) error {
 // Close destroys the engine and releases underlying resources.
 func (e *engine) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 
 	if !e.initialized {
 		e.setLastError(ErrLuaEngineNotInitialized)
+		e.mu.Unlock()
 		return ErrLuaEngineNotInitialized
 	}
 
@@ -142,6 +154,10 @@ func (e *engine) Close() error {
 	e.vm = nil
 	e.businessGlobals = nil
 	e.initialized = false
+	e.mu.Unlock()
+
+	// Wait for watch goroutines outside e.mu so any in-flight e.Load can return cleanly.
+	e.watchersWg.Wait()
 
 	return nil
 }
@@ -700,6 +716,9 @@ func (e *engine) ExecuteSync(ctx context.Context) (any, error) {
 func (e *engine) composeRunCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	cancel := func() {}
 	if e.quota == nil || e.quota.Timeout == 0 {
+		if ctx != nil && ctx.Done() != nil {
+			return ctx, cancel
+		}
 		return nil, cancel
 	}
 	quotaCtx, qCancel := context.WithTimeout(context.Background(), e.quota.Timeout)
@@ -792,10 +811,15 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 	e.watchers[key] = cancel
 	e.watchersMu.Unlock()
 
+	e.watchersWg.Add(1)
 	go func() {
+		defer e.watchersWg.Done()
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()
+			e.watchersMu.Lock()
+			delete(e.watchers, key)
+			e.watchersMu.Unlock()
 			return
 		}
 		for range ch {

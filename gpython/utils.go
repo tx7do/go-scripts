@@ -126,14 +126,17 @@ func callHostFunc(fn any, args []any) any {
 
 	argVals := make([]reflect.Value, fnType.NumIn())
 	for i := 0; i < fnType.NumIn(); i++ {
-		if i < len(args) {
+		paramType := fnType.In(i)
+		if i < len(args) && args[i] != nil {
 			argVals[i] = reflect.ValueOf(args[i])
 			// Try to convert if types don't match.
-			if argVals[i].Type() != fnType.In(i) {
-				if argVals[i].Type().ConvertibleTo(fnType.In(i)) {
-					argVals[i] = argVals[i].Convert(fnType.In(i))
+			if argVals[i].Type() != paramType {
+				if argVals[i].Type().ConvertibleTo(paramType) {
+					argVals[i] = argVals[i].Convert(paramType)
 				}
 			}
+		} else {
+			argVals[i] = reflect.Zero(paramType)
 		}
 	}
 

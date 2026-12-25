@@ -50,7 +50,7 @@ var _ ReadWatcher = (*FileSource)(nil)
 // The returned channel is closed when the context is cancelled. Callers should
 // re-Load the script after receiving from the channel.
 func (fs *FileSource) Watch(ctx context.Context, key string) (<-chan struct{}, error) {
-	ch := make(chan struct{})
+	ch := make(chan struct{}, 1)
 
 	// Get initial mtime.
 	fi, err := os.Stat(key)

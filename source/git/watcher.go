@@ -30,6 +30,7 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 	}
 
 	ch := make(chan struct{}, 1)
+	stopCh := r.getStopCh()
 
 	go func() {
 		defer close(ch)
@@ -40,9 +41,14 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 			select {
 			case <-ctx.Done():
 				return
+			case <-stopCh:
+				return
 			case <-ticker.C:
-				// Attempt to pull latest changes.
-				if err := r.op.Pull(ctx, r.path); err != nil {
+				// Serialize Pull + HeadHash against other Watch goroutines and Load.
+				r.repoMu.Lock()
+				pullErr := r.op.Pull(ctx, r.path)
+				if pullErr != nil {
+					r.repoMu.Unlock()
 					// Pull failed (network issue, merge conflict, etc.);
 					// skip this tick and try again next interval.
 					continue
@@ -50,6 +56,7 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 
 				// Compare HEAD hash with our own baseline.
 				currentHash, err := r.op.HeadHash(r.path)
+				r.repoMu.Unlock()
 				if err != nil {
 					continue
 				}

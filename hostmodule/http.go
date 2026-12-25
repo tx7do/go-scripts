@@ -104,9 +104,12 @@ var blockedNets = mustParseNets(
 	"198.18.0.0/15", // 基准测试段
 	"224.0.0.0/4",
 	"240.0.0.0/4",
+	"::/128",      // IPv6 unspecified
 	"::1/128",
-	"fc00::/7", // IPv6 ULA
+	"64:ff9b::/96", // NAT64 well-known prefix
+	"fc00::/7",     // IPv6 ULA
 	"fe80::/10",
+	"ff00::/8", // IPv6 multicast
 )
 
 // mustParseNets 解析拦网表；写错在包初始化期 panic，不留到第一次出站才报错。
@@ -167,14 +170,18 @@ func CheckAllowedURL(rawURL string, allowed []string, denyLoopback bool) error {
 	}
 
 	for _, pattern := range allowed {
+		pattern = strings.ToLower(strings.TrimSpace(pattern))
 		if pattern == host {
 			return nil
 		}
 		if strings.HasPrefix(pattern, "*.") {
 			suffix := strings.TrimPrefix(pattern, "*")
-			// 仅匹配一级子域：a.example.com 命中 *.example.com；a.b.example.com 不命中
-			if strings.HasSuffix(host, suffix) && !strings.Contains(strings.TrimSuffix(host, suffix), ".") {
-				return nil
+			// 仅匹配一级子域：a.example.com 命中 *.example.com；a.b.example.com 与 .example.com 不命中
+			if strings.HasSuffix(host, suffix) {
+				prefix := strings.TrimSuffix(host, suffix)
+				if prefix != "" && !strings.Contains(prefix, ".") {
+					return nil
+				}
 			}
 		}
 	}
@@ -289,11 +296,16 @@ func dialGuarded(ctx context.Context, dialer *net.Dialer, network, addr string) 
 		return nil, fmt.Errorf("%q resolves to no address", host)
 	}
 
+	// 先校验全部解析记录：只要有一条指向拦网段就整条拒掉，避免先连上公网 IP
+	// 而在遍历结束前就返回，违背“任一记录命中内网即整条拒绝”的约束。
 	for _, ip := range ips {
 		if blocked, reason := IsBlockedIP(ip.IP); blocked {
 			return nil, fmt.Errorf("host %q resolves to %s which is %s — off-host requests must point at a public address",
 				host, ip.IP.String(), reason)
 		}
+	}
+
+	for _, ip := range ips {
 		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
 		if dialErr != nil {
 			// 这个 IP 试不通就接着试下一个：多 A 记录（v4/v6 双栈）是常态，

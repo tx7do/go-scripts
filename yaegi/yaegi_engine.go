@@ -98,6 +98,12 @@ func (e *engine) Init(ctx context.Context) error {
 	// Replay hooks outside the engine locks.
 	for _, h := range hooks {
 		if err := h(ctx); err != nil {
+			e.mu.Lock()
+			e.execMu.Lock()
+			e.interp = nil
+			e.initialized = false
+			e.execMu.Unlock()
+			e.mu.Unlock()
 			e.setLastError(err)
 			return err
 		}
@@ -392,7 +398,7 @@ func (e *engine) RegisterFunction(name string, fn any) error {
 	}
 
 	// Verify fn is actually a function.
-	if reflect.TypeOf(fn).Kind() != reflect.Func {
+	if fn == nil || reflect.TypeOf(fn).Kind() != reflect.Func {
 		err := fmt.Errorf("yaegi engine: RegisterFunction expects a func type, got %T", fn)
 		e.setLastError(err)
 		return err
@@ -612,6 +618,9 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()
+			e.watchersMu.Lock()
+			delete(e.watchers, key)
+			e.watchersMu.Unlock()
 			return
 		}
 		for range ch {

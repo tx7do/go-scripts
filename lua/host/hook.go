@@ -59,8 +59,10 @@ func LoaderHook(engine HookEngine, logger *bLogger.Helper) lua.LGFunction {
 			err := engine.RegisterHook(hookName, description)
 			if err != nil {
 				// Only log error, don't return - we still want to register the callback
-				logger.Debugf(context.Background(), "hook.register: %v (continuing to register callback)", err)
-			} else {
+				if logger != nil {
+					logger.Debugf(context.Background(), "hook.register: %v (continuing to register callback)", err)
+				}
+			} else if logger != nil {
 				logger.Debugf(context.Background(), "Registered hook: %s", hookName)
 			}
 
@@ -70,8 +72,10 @@ func LoaderHook(engine HookEngine, logger *bLogger.Helper) lua.LGFunction {
 					// Register the callback function with the engine
 					// The engine will store the LState and function for later execution
 					engine.RegisterCallback(hookName, L, fn)
-					logger.Debugf(context.Background(), "Registered callback for hook: %s", hookName)
-				} else {
+					if logger != nil {
+						logger.Debugf(context.Background(), "Registered callback for hook: %s", hookName)
+					}
+				} else if logger != nil {
 					logger.Warnf(context.Background(), "Third argument is not a function, ignoring callback")
 				}
 			}
@@ -88,8 +92,15 @@ func LoaderHook(engine HookEngine, logger *bLogger.Helper) lua.LGFunction {
 			scriptTable := L.CheckTable(2)
 
 			// Extract script properties
-			name := scriptTable.RawGetString("name").String()
-			source := scriptTable.RawGetString("source").String()
+			nameVal := scriptTable.RawGetString("name")
+			sourceVal := scriptTable.RawGetString("source")
+			if nameVal == lua.LNil || sourceVal == lua.LNil {
+				L.Push(lua.LBool(false))
+				L.Push(lua.LString("script table requires non-nil 'name' and 'source' fields"))
+				return 2
+			}
+			name := nameVal.String()
+			source := sourceVal.String()
 
 			enabled := true
 			if enabledVal := scriptTable.RawGetString("enabled"); enabledVal != lua.LNil {
@@ -120,13 +131,17 @@ func LoaderHook(engine HookEngine, logger *bLogger.Helper) lua.LGFunction {
 
 			err := engine.AddScript(hookName, script)
 			if err != nil {
-				logger.Errorf(context.Background(), "hook.add_script error: %v", err)
+				if logger != nil {
+					logger.Errorf(context.Background(), "hook.add_script error: %v", err)
+				}
 				L.Push(lua.LBool(false))
 				L.Push(lua.LString(err.Error()))
 				return 2
 			}
 
-			logger.Debugf(context.Background(), "Added script '%s' to hook: %s", name, hookName)
+			if logger != nil {
+				logger.Debugf(context.Background(), "Added script '%s' to hook: %s", name, hookName)
+			}
 			L.Push(lua.LBool(true))
 			return 1
 		}))

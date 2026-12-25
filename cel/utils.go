@@ -93,7 +93,16 @@ func createBinding(fi *funcInfo) func(args ...ref.Val) ref.Val {
 	return func(args ...ref.Val) ref.Val {
 		goArgs := make([]reflect.Value, len(args))
 		for i, arg := range args {
-			goArgs[i] = reflect.ValueOf(celValToGo(arg))
+			native := celValToGo(arg)
+			if native == nil {
+				if i < fi.funcType.NumIn() {
+					goArgs[i] = reflect.Zero(fi.funcType.In(i))
+				} else {
+					goArgs[i] = reflect.Zero(reflect.TypeOf((*any)(nil)).Elem())
+				}
+				continue
+			}
+			goArgs[i] = reflect.ValueOf(native)
 			// Ensure the argument is assignable to the parameter type.
 			if i < fi.funcType.NumIn() {
 				paramType := fi.funcType.In(i)
@@ -174,7 +183,11 @@ func celValToGo(v ref.Val) any {
 	case types.Null:
 		return nil
 	case traits.Lister:
-		size := int64(val.Size().(types.Int))
+		sz, ok := val.Size().(types.Int)
+		if !ok {
+			return v.Value()
+		}
+		size := int64(sz)
 		result := make([]any, size)
 		for i := int64(0); i < size; i++ {
 			result[i] = celValToGo(val.Get(types.Int(i)))
@@ -186,7 +199,11 @@ func celValToGo(v ref.Val) any {
 		for it.HasNext() == types.True {
 			k := it.Next()
 			v2 := val.Get(k)
-			result[string(k.(types.String))] = celValToGo(v2)
+			if ks, ok := k.(types.String); ok {
+				result[string(ks)] = celValToGo(v2)
+			} else {
+				result[fmt.Sprint(k.Value())] = celValToGo(v2)
+			}
 		}
 		return result
 	default:

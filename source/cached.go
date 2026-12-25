@@ -36,9 +36,11 @@ type CachedSource struct {
 	ttl time.Duration
 
 	// timestamps tracks when each key was last fetched from remote.
-	// Used for TTL expiry.
+	// Used for TTL expiry. gen tracks invalidations so an in-flight Load
+	// cannot overwrite a concurrent Invalidate/InvalidateAll with stale data.
 	tsMu sync.Mutex
 	ts   map[string]time.Time
+	gen  map[string]uint64
 }
 
 // Compile-time assertion: *CachedSource implements source.Reader.
@@ -73,6 +75,7 @@ func NewCachedSource(remote Reader, opts ...CachedOption) (*CachedSource, error)
 		loaded:   make(map[string]struct{}),
 		watchers: make(map[string]context.CancelFunc),
 		ts:       make(map[string]time.Time),
+		gen:      make(map[string]uint64),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -94,16 +97,23 @@ func (c *CachedSource) Load(ctx context.Context, key string) (string, error) {
 		}
 	}
 
+	// Capture generation before slow remote fetch so concurrent Invalidate wins.
+	c.tsMu.Lock()
+	beforeGen := c.gen[key]
+	c.tsMu.Unlock()
+
 	// Slow path: fetch from remote.
 	code, err := c.remote.Load(ctx, key)
 	if err != nil {
 		return "", fmt.Errorf("cached source: remote load %q: %w", key, err)
 	}
 
-	// Store in cache.
-	c.cache.Set(key, code)
+	// Only populate cache if no invalidation occurred while remote.Load was in flight.
 	c.tsMu.Lock()
-	c.ts[key] = time.Now()
+	if c.gen[key] == beforeGen {
+		c.cache.Set(key, code)
+		c.ts[key] = time.Now()
+	}
 	c.tsMu.Unlock()
 
 	c.mu.Lock()
@@ -131,9 +141,10 @@ func (c *CachedSource) Close() error {
 // Invalidate removes a key from the cache, forcing the next Load to fetch
 // from the remote.
 func (c *CachedSource) Invalidate(key string) {
-	c.cache.Delete(key)
 	c.tsMu.Lock()
+	c.gen[key]++
 	delete(c.ts, key)
+	c.cache.Delete(key)
 	c.tsMu.Unlock()
 }
 
@@ -142,10 +153,11 @@ func (c *CachedSource) InvalidateAll() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.tsMu.Lock()
 	for key := range c.loaded {
+		c.gen[key]++
 		c.cache.Delete(key)
 	}
-	c.tsMu.Lock()
 	c.ts = make(map[string]time.Time)
 	c.tsMu.Unlock()
 }
@@ -187,13 +199,18 @@ func (c *CachedSource) startWatcherLocked(key string) {
 	go func() {
 		ch, err := w.Watch(ctx, key)
 		if err != nil {
-			// Watch failed; rely on TTL or manual invalidation.
+			// Watch failed; cancel context and remove watcher entry so we don't leak.
+			cancel()
+			c.mu.Lock()
+			delete(c.watchers, key)
+			c.mu.Unlock()
 			return
 		}
 		for range ch {
-			c.cache.Delete(key)
 			c.tsMu.Lock()
+			c.gen[key]++
 			delete(c.ts, key)
+			c.cache.Delete(key)
 			c.tsMu.Unlock()
 		}
 	}()

@@ -21,7 +21,8 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 		return nil, fmt.Errorf("redis source: key %q has not been loaded yet; call Load first", key)
 	}
 
-	ch := make(chan struct{})
+	ch := make(chan struct{}, 1)
+	stopCh := r.getStopCh()
 
 	go func() {
 		defer close(ch)
@@ -31,6 +32,8 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-stopCh:
 				return
 			case <-ticker.C:
 				if r.hasValueChanged(ctx, key) {

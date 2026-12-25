@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"math"
 	"time"
 
 	bLogger "github.com/tx7do/kratos-bootstrap/logger"
@@ -33,13 +34,24 @@ func LoaderUtil(logger *bLogger.Helper, maxSleep ...time.Duration) lua.LGFunctio
 		// util.sleep(seconds)
 		// Sleep for the specified number of seconds (can be fractional)
 		utilModule.RawSetString("sleep", L.NewFunction(func(L *lua.LState) int {
-			seconds := L.CheckNumber(1)
-			duration := time.Duration(float64(seconds) * float64(time.Second))
-			if duration > cap {
+			seconds := float64(L.CheckNumber(1))
+			if math.IsNaN(seconds) || seconds <= 0 {
+				return 0
+			}
+			var duration time.Duration
+			if math.IsInf(seconds, 1) || seconds >= cap.Seconds() {
 				if logger != nil {
-					logger.Warnf(context.Background(), "Lua sleep %v exceeds cap, clamped to %v", duration, cap)
+					logger.Warnf(context.Background(), "Lua sleep %vs exceeds cap, clamped to %v", seconds, cap)
 				}
 				duration = cap
+			} else {
+				duration = time.Duration(seconds * float64(time.Second))
+				if duration > cap {
+					if logger != nil {
+						logger.Warnf(context.Background(), "Lua sleep %v exceeds cap, clamped to %v", duration, cap)
+					}
+					duration = cap
+				}
 			}
 
 			if logger != nil {

@@ -378,13 +378,18 @@ func (e *engine) RegisterFunction(name string, fn any) error {
 		return ErrExprEngineNotInitialized
 	}
 
-	if reflect.TypeOf(fn).Kind() != reflect.Func {
+	if fn == nil || reflect.TypeOf(fn).Kind() != reflect.Func {
 		err := fmt.Errorf("expr engine: RegisterFunction expects a func type, got %T", fn)
 		e.setLastError(err)
 		return err
 	}
 
 	e.mu.Lock()
+	if !e.initialized || e.env == nil {
+		e.mu.Unlock()
+		e.setLastError(ErrExprEngineNotInitialized)
+		return ErrExprEngineNotInitialized
+	}
 	e.env[name] = fn
 	e.mu.Unlock()
 
@@ -519,6 +524,9 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()
+			e.watchersMu.Lock()
+			delete(e.watchers, key)
+			e.watchersMu.Unlock()
 			return
 		}
 		for range ch {

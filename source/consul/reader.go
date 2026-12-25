@@ -35,9 +35,21 @@ type Reader struct {
 
 	prefix string
 
-	mu     sync.RWMutex
-	values map[string]string // key -> last loaded value
-	indexs map[string]uint64 // key -> last ModifyIndex
+	mu       sync.RWMutex
+	values   map[string]string // key -> last loaded value
+	indexs   map[string]uint64 // key -> last ModifyIndex
+	stopOnce sync.Once
+	stopCh   chan struct{}
+}
+
+func (r *Reader) getStopCh() <-chan struct{} {
+	r.mu.Lock()
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	ch := r.stopCh
+	r.mu.Unlock()
+	return ch
 }
 
 // Compile-time assertion: *Reader implements source.Reader.
@@ -144,6 +156,14 @@ func (r *Reader) Load(ctx context.Context, key string) (string, error) {
 
 // Close releases the underlying Consul client resources, if any.
 func (r *Reader) Close() error {
+	r.mu.Lock()
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	stopCh := r.stopCh
+	r.mu.Unlock()
+	r.stopOnce.Do(func() { close(stopCh) })
+
 	if r.closer != nil {
 		return r.closer.Close()
 	}

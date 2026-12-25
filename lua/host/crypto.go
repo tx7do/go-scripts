@@ -74,7 +74,11 @@ func buildCryptoModule(L *lua.LState, logger *bLogger.Helper) {
 		payloadTable := L.CheckTable(1)
 
 		// ConvertCode Lua table to Go map
-		payloadMap := convert.ToGoValue(payloadTable).(map[string]interface{})
+		payloadMap, ok := convert.ToGoValue(payloadTable).(map[string]interface{})
+		if !ok {
+			L.ArgError(1, "expected a key-value table (map)")
+			return 0
+		}
 
 		// Encrypt the payload
 		encrypted, err := crypto.EncryptPayload(payloadMap, "task_id", "task_type")
@@ -96,7 +100,11 @@ func buildCryptoModule(L *lua.LState, logger *bLogger.Helper) {
 		encryptedTable := L.CheckTable(1)
 
 		// ConvertCode Lua table to Go map
-		encryptedMap := convert.ToGoValue(encryptedTable).(map[string]interface{})
+		encryptedMap, ok := convert.ToGoValue(encryptedTable).(map[string]interface{})
+		if !ok {
+			L.ArgError(1, "expected a key-value table (map)")
+			return 0
+		}
 
 		// Decrypt the payload
 		decrypted, err := crypto.DecryptPayload(encryptedMap)
@@ -118,7 +126,11 @@ func buildCryptoModule(L *lua.LState, logger *bLogger.Helper) {
 		payloadTable := L.CheckTable(1)
 
 		// ConvertCode Lua table to Go map
-		payloadMap := convert.ToGoValue(payloadTable).(map[string]interface{})
+		payloadMap, ok := convert.ToGoValue(payloadTable).(map[string]interface{})
+		if !ok {
+			L.ArgError(1, "expected a key-value table (map)")
+			return 0
+		}
 
 		// Check if encrypted
 		hasEncrypted := crypto.HasEncryptedPayload(payloadMap)

@@ -119,10 +119,13 @@ func (e *virtualMachine) initBuiltinLibs() {
 	// require/package.preload and only need the package loaders, so they are
 	// registered regardless of the sandbox whitelist; a script still needs
 	// require/package enabled to actually load them.
-	luajson.Preload(e.L)
-	luahttp.Preload(e.L)
-
-	gluacrypto.Preload(e.L)
+	// Only preload when package is available; otherwise PreloadModule panics
+	// indexing nil package.preload (and scripts cannot require them anyway).
+	if e.L.GetGlobal("package") != Lua.LNil {
+		luajson.Preload(e.L)
+		luahttp.Preload(e.L)
+		gluacrypto.Preload(e.L)
+	}
 
 	//lua_debugger.Preload(e.L)
 
@@ -176,9 +179,19 @@ func (e *virtualMachine) openAllowedLibs() {
 	// libraries (os, io, table, ...) live in their own global; nilling the
 	// global removes them entirely, even on a recycled LState.
 	for name := range stdLibOpeners {
-		if name == Lua.BaseLibName || name == Lua.LoadLibName {
-			// Base has no namespace and Load (package) is special; both are
-			// handled by inclusion above. We don't nil Base/Load globals.
+		if name == Lua.LoadLibName {
+			if _, ok := allowed[name]; !ok {
+				e.L.SetGlobal("package", Lua.LNil)
+				e.L.SetGlobal("require", Lua.LNil)
+			}
+			continue
+		}
+		if name == Lua.BaseLibName {
+			if _, ok := allowed[name]; !ok {
+				for _, fn := range []string{"dofile", "loadfile", "load", "loadstring"} {
+					e.L.SetGlobal(fn, Lua.LNil)
+				}
+			}
 			continue
 		}
 		if _, ok := allowed[name]; !ok {
@@ -205,6 +218,7 @@ func (e *virtualMachine) ClearGlobals(names []string) {
 func (e *virtualMachine) Destroy() {
 	if e.L != nil {
 		luaPool.Return(e.L)
+		e.L = nil
 	}
 }
 
@@ -361,6 +375,8 @@ func (e *virtualMachine) convertToLValue(val interface{}) Lua.LValue {
 		return Lua.LNumber(v)
 	case int64:
 		return Lua.LNumber(v)
+	case uint:
+		return Lua.LNumber(v)
 	case uint8:
 		return Lua.LNumber(v)
 	case uint16:
@@ -384,7 +400,7 @@ func (e *virtualMachine) convertToLValue(val interface{}) Lua.LValue {
 		}
 		return lt
 	default:
-		return nil
+		return Lua.LNil
 	}
 }
 

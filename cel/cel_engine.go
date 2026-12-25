@@ -379,8 +379,21 @@ func (e *engine) RegisterGlobal(name string, value any) error {
 	celType := inferCelType(reflect.TypeOf(value))
 
 	e.mu.Lock()
+	if !e.initialized || e.globals == nil {
+		e.mu.Unlock()
+		e.setLastError(ErrCELEngineNotInitialized)
+		return ErrCELEngineNotInitialized
+	}
+	prev, hadPrev := e.globals[name]
 	e.globals[name] = &globalInfo{value: value, typ: celType}
 	err := e.rebuildEnvLocked()
+	if err != nil {
+		if hadPrev {
+			e.globals[name] = prev
+		} else {
+			delete(e.globals, name)
+		}
+	}
 	e.mu.Unlock()
 
 	if err != nil {
@@ -424,6 +437,11 @@ func (e *engine) RegisterFunction(name string, fn any) error {
 		return ErrCELEngineNotInitialized
 	}
 
+	if fn == nil {
+		err := fmt.Errorf("cel engine: RegisterFunction expects a func type, got <nil>")
+		e.setLastError(err)
+		return err
+	}
 	fnType := reflect.TypeOf(fn)
 	if fnType.Kind() != reflect.Func {
 		err := fmt.Errorf("cel engine: RegisterFunction expects a func type, got %T", fn)
@@ -444,6 +462,12 @@ func (e *engine) RegisterFunction(name string, fn any) error {
 	}
 
 	e.mu.Lock()
+	if !e.initialized || e.hostFuncs == nil {
+		e.mu.Unlock()
+		e.setLastError(ErrCELEngineNotInitialized)
+		return ErrCELEngineNotInitialized
+	}
+	prev, hadPrev := e.hostFuncs[name]
 	e.hostFuncs[name] = &funcInfo{
 		fn:       fn,
 		params:   params,
@@ -451,6 +475,13 @@ func (e *engine) RegisterFunction(name string, fn any) error {
 		funcType: fnType,
 	}
 	err := e.rebuildEnvLocked()
+	if err != nil {
+		if hadPrev {
+			e.hostFuncs[name] = prev
+		} else {
+			delete(e.hostFuncs, name)
+		}
+	}
 	e.mu.Unlock()
 
 	if err != nil {
@@ -518,14 +549,35 @@ func (e *engine) RegisterModule(name string, module any) error {
 	}
 
 	e.mu.Lock()
+	if !e.initialized || e.globals == nil {
+		e.mu.Unlock()
+		e.setLastError(ErrCELEngineNotInitialized)
+		return ErrCELEngineNotInitialized
+	}
+	type savedEntry struct {
+		val *globalInfo
+		had bool
+	}
+	saved := make(map[string]savedEntry, len(syms))
 	for key, val := range syms {
 		globalName := name + "_" + key
+		prev, had := e.globals[globalName]
+		saved[globalName] = savedEntry{val: prev, had: had}
 		e.globals[globalName] = &globalInfo{
 			value: val,
 			typ:   inferCelType(reflect.TypeOf(val)),
 		}
 	}
 	err := e.rebuildEnvLocked()
+	if err != nil {
+		for globalName, s := range saved {
+			if s.had {
+				e.globals[globalName] = s.val
+			} else {
+				delete(e.globals, globalName)
+			}
+		}
+	}
 	e.mu.Unlock()
 
 	if err != nil {
@@ -598,6 +650,9 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()
+			e.watchersMu.Lock()
+			delete(e.watchers, key)
+			e.watchersMu.Unlock()
 			return
 		}
 		for range ch {

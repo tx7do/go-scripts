@@ -141,7 +141,10 @@ func (p *AutoGrowEnginePool) Acquire() (Engine, error) {
 
 	// Fast path: grab an idle instance if one is immediately available.
 	select {
-	case eng := <-p.pool:
+	case eng, ok := <-p.pool:
+		if !ok {
+			return nil, errors.New("script engine: engine pool closed")
+		}
 		return eng, nil
 	default:
 	}

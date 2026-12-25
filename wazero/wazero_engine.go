@@ -228,13 +228,14 @@ func (e *engine) LoadString(ctx context.Context, _ string, code string) error {
 	}
 
 	e.execMu.Lock()
-	defer e.execMu.Unlock()
 	if e.runtime == nil {
+		e.execMu.Unlock()
 		e.setLastError(ErrWazeroRuntimeNotInitialized)
 		return ErrWazeroRuntimeNotInitialized
 	}
 
 	compiled, err := e.runtime.CompileModule(ctx, []byte(code))
+	e.execMu.Unlock()
 	if err != nil {
 		wrapped := fmt.Errorf("%w: %v", ErrWazeroCompileFailed, err)
 		e.setLastError(wrapped)
@@ -242,6 +243,12 @@ func (e *engine) LoadString(ctx context.Context, _ string, code string) error {
 	}
 
 	e.mu.Lock()
+	if !e.initialized {
+		e.mu.Unlock()
+		_ = compiled.Close(ctx)
+		e.setLastError(ErrWazeroEngineNotInitialized)
+		return ErrWazeroEngineNotInitialized
+	}
 	e.compiledMods = append(e.compiledMods, compiled)
 	e.mu.Unlock()
 
@@ -391,8 +398,21 @@ func (e *engine) RegisterFunction(name string, fn any) error {
 	}
 
 	e.mu.Lock()
+	if !e.initialized || e.hostFunctions == nil {
+		e.mu.Unlock()
+		e.setLastError(ErrWazeroEngineNotInitialized)
+		return ErrWazeroEngineNotInitialized
+	}
+	prev, hadPrev := e.hostFunctions[name]
 	e.hostFunctions[name] = fn
 	err := e.rebuildHostModule()
+	if err != nil {
+		if hadPrev {
+			e.hostFunctions[name] = prev
+		} else {
+			delete(e.hostFunctions, name)
+		}
+	}
 	e.mu.Unlock()
 
 	if err != nil {
@@ -545,6 +565,9 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()
+			e.watchersMu.Lock()
+			delete(e.watchers, key)
+			e.watchersMu.Unlock()
 			return
 		}
 		for range ch {

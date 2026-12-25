@@ -373,6 +373,11 @@ func (e *engine) GetGlobal(name string) (any, error) {
 		return nil, ErrStarlarkEngineNotInitialized
 	}
 
+	// Snapshot host predeclared before taking e.execMu to avoid inverting lock order (mu -> execMu).
+	e.mu.RLock()
+	hostVal, hostOK := e.hostPredeclared[name]
+	e.mu.RUnlock()
+
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
 
@@ -382,17 +387,14 @@ func (e *engine) GetGlobal(name string) (any, error) {
 		return starlarkToGo(v), nil
 	}
 
-	e.mu.RLock()
-	v, ok := e.hostPredeclared[name]
-	e.mu.RUnlock()
-	if !ok {
+	if !hostOK {
 		wrapped := fmt.Errorf("%w: %s", ErrStarlarkGlobalNotFound, name)
 		e.setLastError(wrapped)
 		return nil, wrapped
 	}
 
 	e.ClearError()
-	return starlarkToGo(v), nil
+	return starlarkToGo(hostVal), nil
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -406,13 +408,18 @@ func (e *engine) RegisterFunction(name string, fn any) error {
 		return ErrStarlarkEngineNotInitialized
 	}
 
-	if reflect.TypeOf(fn).Kind() != reflect.Func {
+	if fn == nil || reflect.TypeOf(fn).Kind() != reflect.Func {
 		err := fmt.Errorf("starlark engine: RegisterFunction expects a func type, got %T", fn)
 		e.setLastError(err)
 		return err
 	}
 
 	e.mu.Lock()
+	if !e.initialized || e.hostFuncs == nil || e.hostPredeclared == nil {
+		e.mu.Unlock()
+		e.setLastError(ErrStarlarkEngineNotInitialized)
+		return ErrStarlarkEngineNotInitialized
+	}
 	e.hostFuncs[name] = fn
 	builtin := starlark.NewBuiltin(name, func(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		return callHostFuncFromStarlark(fn, args)
@@ -431,15 +438,19 @@ func (e *engine) CallFunction(_ context.Context, name string, args ...any) (any,
 		return nil, ErrStarlarkEngineNotInitialized
 	}
 
+	// Snapshot host maps before taking e.execMu to avoid inverting lock order (mu -> execMu).
+	e.mu.RLock()
+	hostPredeclared, hasPredeclared := e.hostPredeclared[name]
+	hostFn, isHost := e.hostFuncs[name]
+	e.mu.RUnlock()
+
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
 
 	// Look in script globals first.
 	fn, ok := e.scriptGlobals[name]
 	if !ok {
-		e.mu.RLock()
-		fn, ok = e.hostPredeclared[name]
-		e.mu.RUnlock()
+		fn, ok = hostPredeclared, hasPredeclared
 	}
 	if !ok || fn == nil {
 		wrapped := fmt.Errorf("%w: %s", ErrStarlarkFunctionNotFound, name)
@@ -448,9 +459,6 @@ func (e *engine) CallFunction(_ context.Context, name string, args ...any) (any,
 	}
 
 	// If it's a host function stored internally, call via Go reflection.
-	e.mu.RLock()
-	hostFn, isHost := e.hostFuncs[name]
-	e.mu.RUnlock()
 	if isHost {
 		result := callHostFunc(hostFn, args)
 		e.ClearError()
@@ -574,6 +582,9 @@ func (e *engine) StartWatch(ctx context.Context, key string) error {
 		ch, err := watcher.Watch(watchCtx, key)
 		if err != nil {
 			cancel()
+			e.watchersMu.Lock()
+			delete(e.watchers, key)
+			e.watchersMu.Unlock()
 			return
 		}
 		for range ch {

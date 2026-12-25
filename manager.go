@@ -109,5 +109,9 @@ func (m *Manager) SetDefault(name string) {
 
 // GetDefault returns the default Engine.
 func (m *Manager) GetDefault() (Engine, bool) {
-	return m.Get(m.defaultName)
+	m.mu.RLock()
+	name := m.defaultName
+	eng, ok := m.engines[name]
+	m.mu.RUnlock()
+	return eng, ok
 }

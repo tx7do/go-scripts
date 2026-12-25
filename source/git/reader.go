@@ -39,10 +39,23 @@ type Reader struct {
 
 	pullInterval time.Duration
 
+	repoMu  sync.Mutex        // serializes git Pull / ReadFile / HeadHash on the working tree
 	mu      sync.RWMutex
-	hashes  map[string]string // key -> last HEAD hash at Load time
-	cleanup bool              // whether we own the temp dir
-	closed  bool
+	hashes   map[string]string // key -> last HEAD hash at Load time
+	cleanup  bool              // whether we own the temp dir
+	closed   bool
+	stopOnce sync.Once
+	stopCh   chan struct{}
+}
+
+func (r *Reader) getStopCh() <-chan struct{} {
+	r.mu.Lock()
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	ch := r.stopCh
+	r.mu.Unlock()
+	return ch
 }
 
 // Compile-time assertion: *Reader implements source.Reader.
@@ -153,7 +166,14 @@ func (r *Reader) Load(ctx context.Context, key string) (string, error) {
 
 	resolved := r.resolveKey(key)
 
+	r.repoMu.Lock()
 	b, err := r.op.ReadFile(r.path, resolved)
+	var hash string
+	var hashErr error
+	if err == nil {
+		hash, hashErr = r.op.HeadHash(r.path)
+	}
+	r.repoMu.Unlock()
 	if err != nil {
 		if os.IsNotExist(err) || isNotExist(err) {
 			return "", fmt.Errorf("%w: %s", ErrNotFound, resolved)
@@ -162,7 +182,7 @@ func (r *Reader) Load(ctx context.Context, key string) (string, error) {
 	}
 
 	// Record the current HEAD hash for this key (used by Watch).
-	if hash, hashErr := r.op.HeadHash(r.path); hashErr == nil {
+	if hashErr == nil {
 		r.mu.Lock()
 		r.hashes[key] = hash
 		r.mu.Unlock()
@@ -181,6 +201,12 @@ func (r *Reader) Close() error {
 		return nil
 	}
 	r.closed = true
+
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	stopCh := r.stopCh
+	r.stopOnce.Do(func() { close(stopCh) })
 
 	if r.cleanup && r.path != "" {
 		return r.op.Cleanup(r.path)

@@ -35,8 +35,20 @@ type Reader struct {
 
 	prefix string
 
-	mu     sync.RWMutex
-	values map[string]string // key -> last loaded value
+	mu       sync.RWMutex
+	values   map[string]string // key -> last loaded value
+	stopOnce sync.Once
+	stopCh   chan struct{}
+}
+
+func (r *Reader) getStopCh() <-chan struct{} {
+	r.mu.Lock()
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	ch := r.stopCh
+	r.mu.Unlock()
+	return ch
 }
 
 // Compile-time assertion: *Reader implements source.Reader.
@@ -132,6 +144,14 @@ func (r *Reader) Load(ctx context.Context, key string) (string, error) {
 
 // Close releases the underlying etcd client.
 func (r *Reader) Close() error {
+	r.mu.Lock()
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	stopCh := r.stopCh
+	r.mu.Unlock()
+	r.stopOnce.Do(func() { close(stopCh) })
+
 	if r.closer != nil {
 		return r.closer.Close()
 	}

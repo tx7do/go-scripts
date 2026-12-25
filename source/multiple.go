@@ -94,12 +94,16 @@ func (ms *MultiSource) loadFirstOK(ctx context.Context, key string) (string, err
 
 	var errs []error
 	for i := 0; i < len(ms.sources); i++ {
-		r := <-ch
-		if r.err == nil {
-			cancel() // tell other goroutines to bail out ASAP
-			return r.code, nil
+		select {
+		case <-ctx.Done():
+			return "", fmt.Errorf("multi source(first-ok): context canceled for %q: %w", key, ctx.Err())
+		case r := <-ch:
+			if r.err == nil {
+				cancel() // tell other goroutines to bail out ASAP
+				return r.code, nil
+			}
+			errs = append(errs, r.err)
 		}
-		errs = append(errs, r.err)
 	}
 	return "", fmt.Errorf("multi source(first-ok): all sources failed for %q: %w", key, errors.Join(errs...))
 }

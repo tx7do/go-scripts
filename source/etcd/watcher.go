@@ -27,12 +27,15 @@ func (r *Reader) Watch(ctx context.Context, key string) (<-chan struct{}, error)
 	// Buffered so a signal is never lost if the receiver hasn't started
 	// draining yet.
 	ch := make(chan struct{}, 1)
+	stopCh := r.getStopCh()
 
 	go func() {
 		defer close(ch)
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-stopCh:
 				return
 			case resp, ok := <-watchCh:
 				if !ok {

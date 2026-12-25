@@ -33,7 +33,8 @@ type ModuleDef struct {
 // convertForFormatVal 将 float64 整数值转为 int，便于 %d 格式化。
 func convertForFormatVal(val any) any {
 	if f, ok := val.(float64); ok {
-		if f == math.Floor(f) && !math.IsInf(f, 0) && !math.IsNaN(f) {
+		if f == math.Floor(f) && !math.IsInf(f, 0) && !math.IsNaN(f) &&
+			f >= float64(math.MinInt) && f < float64(math.MaxInt) {
 			return int(f)
 		}
 	}
@@ -133,9 +134,17 @@ func ModuleUtil(maxSleep ...time.Duration) ModuleDef {
 		Name: "util",
 		Funcs: map[string]any{
 			"sleep": func(seconds float64) {
-				d := time.Duration(seconds * float64(time.Second))
-				if d > cap {
+				if math.IsNaN(seconds) || seconds <= 0 {
+					return
+				}
+				var d time.Duration
+				if math.IsInf(seconds, 1) || seconds >= cap.Seconds() {
 					d = cap
+				} else {
+					d = time.Duration(seconds * float64(time.Second))
+					if d > cap {
+						d = cap
+					}
 				}
 				time.Sleep(d)
 			},

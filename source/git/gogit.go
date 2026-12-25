@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	gogit "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
@@ -52,8 +53,9 @@ func (g *goGit) Clone(ctx contextWrap, repoURL, localPath, branch string, depth 
 
 	_, err := gogit.PlainClone(localPath, opts)
 	if err != nil {
-		// If branch-as-branch failed, try as tag.
+		// If branch-as-branch failed, clean up any partial localPath and try as tag.
 		if branch != "HEAD" && branch != "" && !isFullRef(branch) {
+			_ = os.RemoveAll(localPath)
 			opts.ReferenceName = plumbing.NewTagReferenceName(branch)
 			_, err2 := gogit.PlainClone(localPath, opts)
 			if err2 == nil {
@@ -95,7 +97,15 @@ func (g *goGit) Pull(ctx contextWrap, localPath string) error {
 
 // ReadFile implements gitAPI.ReadFile.
 func (g *goGit) ReadFile(localPath, key string) ([]byte, error) {
-	fullPath := filepath.Join(localPath, filepath.FromSlash(key))
+	baseAbs, err := filepath.Abs(localPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve repo path: %w", err)
+	}
+	fullPath := filepath.Clean(filepath.Join(baseAbs, filepath.FromSlash(key)))
+	rel, err := filepath.Rel(baseAbs, fullPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("invalid key %q: escapes repository root", key)
+	}
 	return os.ReadFile(fullPath)
 }
 

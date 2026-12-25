@@ -43,6 +43,18 @@ type Reader struct {
 	values    map[string]string // key -> last loaded value
 	checksums map[string]string // key -> last checksum (for change detection)
 	closed    bool
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+}
+
+func (r *Reader) getStopCh() <-chan struct{} {
+	r.mu.Lock()
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	ch := r.stopCh
+	r.mu.Unlock()
+	return ch
 }
 
 // Compile-time assertion: *Reader implements source.Reader.
@@ -143,6 +155,12 @@ func (r *Reader) Close() error {
 		return nil
 	}
 	r.closed = true
+
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	stopCh := r.stopCh
+	r.stopOnce.Do(func() { close(stopCh) })
 
 	if r.ownsAPI && r.api != nil {
 		return r.api.Close()

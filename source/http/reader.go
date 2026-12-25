@@ -40,6 +40,18 @@ type Reader struct {
 
 	mu        sync.RWMutex
 	checksums map[string]uint32 // key -> CRC32 of last loaded body
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+}
+
+func (r *Reader) getStopCh() <-chan struct{} {
+	r.mu.Lock()
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	ch := r.stopCh
+	r.mu.Unlock()
+	return ch
 }
 
 // Compile-time assertion: *Reader implements source.Reader.
@@ -130,6 +142,14 @@ func (r *Reader) Load(ctx context.Context, key string) (string, error) {
 // resources to release, so this is a no-op; the method exists to satisfy the
 // [source.Reader] interface.
 func (r *Reader) Close() error {
+	r.mu.Lock()
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	stopCh := r.stopCh
+	r.mu.Unlock()
+	r.stopOnce.Do(func() { close(stopCh) })
+
 	r.client.CloseIdleConnections()
 	return nil
 }

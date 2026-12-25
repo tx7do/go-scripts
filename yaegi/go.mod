@@ -6,8 +6,8 @@ replace github.com/tx7do/go-scripts => ../
 
 require (
 	github.com/stretchr/testify v1.11.1
-	github.com/traefik/yaegi v0.16.1
-	github.com/tx7do/go-scripts v0.0.8
+	github.com/traefik/yaegi v0.16.3
+	github.com/tx7do/go-scripts v0.2.0
 )
 
 require (
